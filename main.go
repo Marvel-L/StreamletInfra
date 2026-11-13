@@ -1,4 +1,4 @@
-// Command StreamletInfra demonstrates running a task on the elected instance.
+// Command StreamletInfra demonstrates checking master status before a task.
 package main
 
 import (
@@ -37,32 +37,34 @@ func main() {
 		}
 	}()
 
-	elector, err := masterelection.New(masterelection.NewRedisBackend(client), masterelection.Config{
-		Key:      key,
-		Identity: os.Getenv("HOSTNAME"),
-	})
+	elector, err := masterelection.New(client, key)
 	if err != nil {
 		log.Printf("create elector: %v", err)
 		return
 	}
-	if err := elector.Run(ctx, func(leaderCtx context.Context) error {
-		log.Print("became master")
-		defer log.Print("master task stopped")
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-leaderCtx.Done():
-				return nil
-			case <-ticker.C:
-				if leaderCtx.Err() != nil {
-					return nil
-				}
-				// Replace this with work that observes leaderCtx cancellation.
+	// Keep renewing until the main task loop has stopped.
+	electionCtx, cancelElection := context.WithCancel(context.Background())
+	defer cancelElection()
+	done := make(chan error, 1)
+	go func() { done <- elector.Run(electionCtx) }()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			cancelElection()
+			if err := <-done; err != nil {
+				log.Printf("stop election: %v", err)
+			}
+			return
+		case err := <-done:
+			log.Printf("election stopped: %v", err)
+			return
+		case <-ticker.C:
+			if ctx.Err() == nil && elector.IsMaster() {
+				// This task runs synchronously and finishes before shutdown.
 				log.Print("running master task")
 			}
 		}
-	}); err != nil {
-		log.Printf("election stopped: %v", err)
 	}
 }

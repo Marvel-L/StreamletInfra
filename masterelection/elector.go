@@ -1,4 +1,4 @@
-// Package masterelection coordinates a cancellable master task across instances.
+// Package masterelection selects a master instance using a Redis lease.
 package masterelection
 
 import (
@@ -7,205 +7,115 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
-var (
-	// ErrAlreadyRunning means Run is already active on this Elector.
-	ErrAlreadyRunning = errors.New("master election is already running")
-	// ErrLeadershipLost means the lease expired or could not be renewed safely.
-	ErrLeadershipLost = errors.New("master lease lost")
+const (
+	leaseTTL         = 40 * time.Second
+	electionInterval = 10 * time.Second
+	operationTimeout = 3 * time.Second
 )
 
-// Backend implements an atomic, expiring lease. Renew and Release must compare
-// the token before changing the lease. Implementations must observe ctx.
-type Backend interface {
-	Acquire(ctx context.Context, key, token string, ttl time.Duration) (bool, error)
-	Renew(ctx context.Context, key, token string, ttl time.Duration) (bool, error)
-	Release(ctx context.Context, key, token string) error
-}
+var renewScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`)
 
-// Config controls one election. All contenders must use the same backend and Key.
-// Zero durations select defaults; negative durations are invalid.
-type Config struct {
-	Key              string
-	Identity         string
-	TTL              time.Duration
-	RenewInterval    time.Duration
-	RetryInterval    time.Duration
-	OperationTimeout time.Duration
-}
+var releaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 
-// Elector owns one election loop and provides a concurrency-safe local status.
+// Elector competes for one Redis key. The caller owns the Redis client.
 type Elector struct {
-	backend  Backend
-	config   Config
-	running  atomic.Bool
-	isMaster atomic.Bool
+	client  redis.UniversalClient
+	key     string
+	until   atomic.Pointer[time.Time]
+	running atomic.Bool
 }
 
-// New creates an elector. Defaults are TTL 40s, renewal 10s, retry 5s and
-// operation timeout 3s. Renewal interval plus timeout must be less than TTL.
-func New(backend Backend, config Config) (*Elector, error) {
-	if backend == nil {
-		return nil, errors.New("master election backend is required")
+// New creates an elector. Contenders must use the same Redis and key.
+// Configure the client with ContextTimeoutEnabled: true.
+func New(client redis.UniversalClient, key string) (*Elector, error) {
+	if client == nil || key == "" {
+		return nil, errors.New("Redis client and election key are required")
 	}
-	if config.Key == "" {
-		return nil, errors.New("master election key is required")
-	}
-	if config.TTL == 0 {
-		config.TTL = 40 * time.Second
-	}
-	if config.RenewInterval == 0 {
-		config.RenewInterval = 10 * time.Second
-	}
-	if config.RetryInterval == 0 {
-		config.RetryInterval = 5 * time.Second
-	}
-	if config.OperationTimeout == 0 {
-		config.OperationTimeout = 3 * time.Second
-	}
-	if config.TTL < time.Millisecond || config.RenewInterval <= 0 ||
-		config.RetryInterval <= 0 || config.OperationTimeout <= 0 {
-		return nil, errors.New("TTL must be at least 1ms and election intervals must be positive")
-	}
-	// Redis stores millisecond TTLs. Use the same precision for local expiry.
-	config.TTL = config.TTL.Truncate(time.Millisecond)
-	if config.RenewInterval >= config.TTL ||
-		config.OperationTimeout >= config.TTL-config.RenewInterval {
-		return nil, errors.New("renew interval plus operation timeout must be less than TTL")
-	}
-	return &Elector{backend: backend, config: config}, nil
+	return &Elector{client: client, key: key}, nil
 }
 
-// IsMaster reports local lease status. It is informational, not a fencing check
-// or a substitute for observing the context passed to the master task.
+// IsMaster reports whether the locally recorded lease is still valid.
+// It does not prevent ownership changing after this check.
 func (e *Elector) IsMaster() bool {
-	return e.isMaster.Load()
+	until := e.until.Load()
+	return until != nil && time.Now().Before(*until)
 }
 
-// Run competes until it acquires a lease, then runs task once. On cancellation
-// it cancels task, renews while task drains, and releases after task returns.
-// On renewal failure or expiry it cancels task and returns ErrLeadershipLost
-// after task returns. Backend errors while competing return immediately.
-//
-// task must observe cancellation and join its own goroutines before returning.
-// A completed Run can be called again; concurrent calls are rejected.
-func (e *Elector) Run(ctx context.Context, task func(context.Context) error) error {
-	if task == nil {
-		return errors.New("master task is required")
-	}
+// Run immediately competes, then acquires or renews every 10 seconds.
+// Redis errors clear master status and are logged before the next attempt.
+// Cancel ctx to stop and release the lease; stop business tasks first.
+// Concurrent Run calls on the same elector are rejected.
+func (e *Elector) Run(ctx context.Context) (err error) {
 	if !e.running.CompareAndSwap(false, true) {
-		return ErrAlreadyRunning
+		return errors.New("election is already running")
 	}
 	defer e.running.Store(false)
-
 	random := make([]byte, 16)
 	if _, err := rand.Read(random); err != nil {
-		return fmt.Errorf("generate master token: %w", err)
+		return fmt.Errorf("generate election token: %w", err)
 	}
-	token := e.config.Identity + ":" + hex.EncodeToString(random)
-	for {
-		if ctx.Err() != nil {
-			return nil
+	token := hex.EncodeToString(random)
+	defer func() {
+		e.until.Store(nil)
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), operationTimeout)
+		defer cancel()
+		if releaseErr := releaseScript.Run(releaseCtx, e.client, []string{e.key}, token).Err(); releaseErr != nil {
+			err = fmt.Errorf("release master lease: %w", releaseErr)
 		}
-		started := time.Now()
-		opCtx, cancel := context.WithTimeout(ctx, e.config.OperationTimeout)
-		acquired, err := e.backend.Acquire(opCtx, e.config.Key, token, e.config.TTL)
-		cancel()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("acquire master lease: %w", err)
+	}()
+	ticker := time.NewTicker(electionInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := e.tryLock(ctx, token); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "master election failed", "key", e.key, "error", err)
 		}
-		if acquired {
-			// Count the TTL from request start, so network latency cannot extend
-			// our local view beyond Redis's expiry time.
-			return e.runMaster(ctx, token, started.Add(e.config.TTL), task)
-		}
-		timer := time.NewTimer(e.config.RetryInterval)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return nil
-		case <-timer.C:
+		case <-ticker.C:
 		}
 	}
+	return nil
 }
 
-func (e *Elector) runMaster(ctx context.Context, token string, validUntil time.Time, task func(context.Context) error) (result error) {
-	defer func() {
-		e.isMaster.Store(false)
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.config.OperationTimeout)
-		defer cancel()
-		if err := e.backend.Release(releaseCtx, e.config.Key, token); err != nil {
-			result = errors.Join(result, fmt.Errorf("release master lease: %w", err))
-		}
-	}()
-	if ctx.Err() != nil {
-		return nil
+func (e *Elector) tryLock(ctx context.Context, token string) error {
+	// Count TTL from request start, rather than adding network time to it.
+	until := time.Now().Add(leaseTTL)
+	opCtx, cancel := context.WithTimeout(ctx, operationTimeout)
+	defer cancel()
+	var acquired bool
+	var err error
+	if e.IsMaster() {
+		var result int64
+		result, err = renewScript.Run(opCtx, e.client, []string{e.key}, token, leaseTTL.Milliseconds()).Int64()
+		acquired = result == 1
+	} else {
+		acquired, err = e.client.SetNX(opCtx, e.key, token, leaseTTL).Result()
 	}
-	if !time.Now().Before(validUntil) {
-		return ErrLeadershipLost
-	}
-
-	leaderCtx, cancelTask := context.WithCancel(ctx)
-	defer cancelTask()
-	done := make(chan error, 1)
-	e.isMaster.Store(true)
-	go func() {
-		done <- task(leaderCtx)
-	}()
-
-	ticker := time.NewTicker(e.config.RenewInterval)
-	defer ticker.Stop()
-	deadline := time.NewTimer(time.Until(validUntil))
-	defer deadline.Stop()
-	parentDone := ctx.Done()
-	for {
-		if !time.Now().Before(validUntil) {
-			e.isMaster.Store(false)
-			cancelTask()
-			return errors.Join(ErrLeadershipLost, <-done)
+	if err != nil || !acquired || opCtx.Err() != nil {
+		e.until.Store(nil)
+		if err == nil {
+			err = opCtx.Err()
 		}
-		select {
-		case err := <-done:
-			return err
-		case <-parentDone:
-			e.isMaster.Store(false)
-			cancelTask()
-			parentDone = nil // Continue renewing until the task has drained.
-		case <-deadline.C:
-			e.isMaster.Store(false)
-			cancelTask()
-			return errors.Join(ErrLeadershipLost, <-done)
-		case <-ticker.C:
-			started := time.Now()
-			if !started.Before(validUntil) {
-				e.isMaster.Store(false)
-				cancelTask()
-				return errors.Join(ErrLeadershipLost, <-done)
-			}
-			opDeadline := started.Add(e.config.OperationTimeout)
-			if validUntil.Before(opDeadline) {
-				opDeadline = validUntil
-			}
-			// Shutdown cancellation does not interrupt renewal while draining.
-			opCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), opDeadline)
-			renewed, err := e.backend.Renew(opCtx, e.config.Key, token, e.config.TTL)
-			cancel()
-			if err != nil || !renewed || !time.Now().Before(validUntil) {
-				e.isMaster.Store(false)
-				cancelTask()
-				if err != nil {
-					return errors.Join(ErrLeadershipLost, fmt.Errorf("renew master lease: %w", err), <-done)
-				}
-				return errors.Join(ErrLeadershipLost, <-done)
-			}
-			validUntil = started.Add(e.config.TTL)
-			deadline.Reset(time.Until(validUntil))
-		}
+		return err
 	}
+	e.until.Store(&until)
+	return nil
 }
