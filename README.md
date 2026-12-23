@@ -1,6 +1,8 @@
 # StreamletInfra
 
-可复用的 Go 基础设施组件，当前提供基于 Redis 的多实例选主。
+可复用的 Go 基础设施组件，提供 Redis 多实例选主、分布式锁、缓存治理和 WebSocket 连接管理。
+
+WebSocket 框架见 [ws/README.md](ws/README.md)：使用 `Hub + Conn + Config` 接入协议，支持鉴权、消息回调、心跳、请求响应、自动重连与订阅恢复。
 
 ## 选主逻辑
 

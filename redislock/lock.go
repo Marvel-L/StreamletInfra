@@ -37,7 +37,6 @@ func TryLock(ctx context.Context, client *redis.Client, key string, ttl time.Dur
 	if ttl <= 0 {
 		return nil, errors.New("锁的有效期必须大于零")
 	}
-
 	// Redis 的有效期精确到毫秒；加锁和续约统一使用同一个值。
 	ttl = max(time.Millisecond, ttl.Truncate(time.Millisecond))
 	// 每次生成新凭证；一条 SET 命令同时完成“不存在才写入”和“设置过期时间”。
